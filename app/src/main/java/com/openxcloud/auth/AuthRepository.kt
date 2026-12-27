@@ -176,6 +176,7 @@ class AuthRepository(private val context: Context) {
             .build()
         val req = Request.Builder()
             .url("https://login.live.com/oauth20_token.srf")
+            .header("Origin", "https://www.xbox.com")
             .post(body)
             .build()
         http.newCall(req).execute().use { resp ->
@@ -449,6 +450,7 @@ class AuthRepository(private val context: Context) {
         val req = Request.Builder()
             .url("https://login.microsoftonline.com/consumers/oauth2/v2.0/token")
             .header("Cache-Control", "no-store, must-revalidate, no-cache")
+            .header("Origin", "https://www.xbox.com")
             .post(body)
             .build()
         http.newCall(req).execute().use { resp ->
@@ -480,6 +482,7 @@ class AuthRepository(private val context: Context) {
             .build()
         val req = Request.Builder()
             .url("https://login.microsoftonline.com/consumers/oauth2/v2.0/token")
+            .header("Origin", "https://www.xbox.com")
             .post(body)
             .build()
         val accessToken = runCatching {
