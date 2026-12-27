@@ -59,6 +59,7 @@ class AuthRepository(private val context: Context) {
         private const val COOKIE_UA = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
         private const val PREFS_NAME = "xcloud_tv_auth"
         private const val KEY_REFRESH_TOKEN = "refresh_token"
+        private const val KEY_SAVED_COOKIE = "saved_ms_cookie"
         private const val KEY_SELECTED_REGION = "selected_region_host"
         private const val KEY_SESSION = "gssv_session"
         private const val KEY_GAMERTAG = "gamertag"
@@ -95,7 +96,7 @@ class AuthRepository(private val context: Context) {
     }
 
     fun clearAuth() {
-        prefs.edit().remove(KEY_REFRESH_TOKEN).remove(KEY_SESSION).remove(KEY_GAMERTAG).apply()
+        prefs.edit().remove(KEY_REFRESH_TOKEN).remove(KEY_SAVED_COOKIE).remove(KEY_SESSION).remove(KEY_GAMERTAG).apply()
     }
 
     /** The Xbox Live gamertag seen at the last login, for the account row in the app menu. */
@@ -166,41 +167,78 @@ class AuthRepository(private val context: Context) {
      * required by xCloud's `/v5/sessions/cloud/{id}/connect` when a session enters `ReadyToConnect`.
      */
     suspend fun getMsalTransferToken(): String = withContext(Dispatchers.IO) {
-        val refreshToken = prefs.getString(KEY_REFRESH_TOKEN, null)
-            ?: throw IOException("No saved refresh token for MSAL transfer.")
         val transferScope = "service::http://Passport.NET/purpose::PURPOSE_XBOX_CLOUD_CONSOLE_TRANSFER_TOKEN"
-        val attempts = listOf(
-            "https://login.microsoftonline.com/consumers/oauth2/v2.0/token" to true,
-            "https://login.live.com/oauth20_token.srf" to true,
-            "https://login.live.com/oauth20_token.srf" to false,
-        )
-        var lastError = ""
-        for ((url, withOrigin) in attempts) {
-            val body = FormBody.Builder()
-                .add("client_id", CLIENT_ID)
-                .add("scope", transferScope)
-                .add("grant_type", "refresh_token")
-                .add("refresh_token", refreshToken)
-                .build()
-            val req = Request.Builder()
-                .url(url)
-                .apply { if (withOrigin) header("Origin", "https://www.xbox.com") }
-                .post(body)
-                .build()
-            val res = http.newCall(req).execute().use { resp ->
-                resp.isSuccessful to (resp.code to resp.body?.string().orEmpty())
-            }
-            if (res.first) {
-                val json = JSONObject(res.second.second)
-                val rotated = json.optString("refresh_token", "")
-                if (rotated.isNotBlank()) {
-                    prefs.edit().putString(KEY_REFRESH_TOKEN, rotated).apply()
+        val errors = mutableListOf<String>()
+
+        // 1. Coba langsung pakai cookie jika user login via cookie (paling andal untuk SPA token)
+        val savedCookie = prefs.getString(KEY_SAVED_COOKIE, null)
+        if (!savedCookie.isNullOrBlank()) {
+            try {
+                val parsed = CookieParser.parse(savedCookie)
+                val (verifier, challenge) = generatePkcePair()
+                val codeScope = "$transferScope openid profile offline_access"
+                val code = requestAuthCodeWithCookies(parsed, challenge, codeScope)
+                val body = FormBody.Builder()
+                    .add("client_id", CLIENT_ID)
+                    .add("grant_type", "authorization_code")
+                    .add("code", code)
+                    .add("redirect_uri", COOKIE_REDIRECT_URI)
+                    .add("code_verifier", verifier)
+                    .add("scope", transferScope)
+                    .build()
+                val req = Request.Builder()
+                    .url("https://login.microsoftonline.com/consumers/oauth2/v2.0/token")
+                    .header("Origin", "https://www.xbox.com")
+                    .header("Cache-Control", "no-store, must-revalidate, no-cache")
+                    .post(body)
+                    .build()
+                http.newCall(req).execute().use { resp ->
+                    val txt = resp.body?.string().orEmpty()
+                    if (resp.isSuccessful) {
+                        return@withContext JSONObject(txt).getString("access_token")
+                    }
+                    errors.add("cookie-lpt(${resp.code}): ${txt.take(180)}")
                 }
-                return@withContext json.getString("access_token")
+            } catch (e: Exception) {
+                errors.add("cookie-lpt: ${e.message}")
             }
-            lastError = "($url origin=$withOrigin ${res.second.first}): ${res.second.second}"
         }
-        throw IOException("MSAL transfer token failed $lastError")
+
+        // 2. Fallback pakai refresh_token (jalur bawaan Device Code)
+        val refreshToken = prefs.getString(KEY_REFRESH_TOKEN, null)
+        if (!refreshToken.isNullOrBlank()) {
+            val attempts = listOf(
+                "https://login.microsoftonline.com/consumers/oauth2/v2.0/token" to true,
+                "https://login.live.com/oauth20_token.srf" to true,
+            )
+            for ((url, withOrigin) in attempts) {
+                val body = FormBody.Builder()
+                    .add("client_id", CLIENT_ID)
+                    .add("scope", transferScope)
+                    .add("grant_type", "refresh_token")
+                    .add("refresh_token", refreshToken)
+                    .build()
+                val req = Request.Builder()
+                    .url(url)
+                    .apply { if (withOrigin) header("Origin", "https://www.xbox.com") }
+                    .post(body)
+                    .build()
+                val res = http.newCall(req).execute().use { resp ->
+                    resp.isSuccessful to (resp.code to resp.body?.string().orEmpty())
+                }
+                if (res.first) {
+                    val json = JSONObject(res.second.second)
+                    val rotated = json.optString("refresh_token", "")
+                    if (rotated.isNotBlank()) {
+                        prefs.edit().putString(KEY_REFRESH_TOKEN, rotated).apply()
+                    }
+                    return@withContext json.getString("access_token")
+                }
+                errors.add("${url.substringAfter("//").substringBefore("/")}(${res.second.first}): ${res.second.second.take(180)}")
+            }
+        }
+
+        throw IOException("MSAL transfer token failed: " + errors.joinToString(" | "))
     }
 
     suspend fun startDeviceCodeAuth(): DeviceCodeResponse = withContext(Dispatchers.IO) {
@@ -261,7 +299,7 @@ class AuthRepository(private val context: Context) {
                     val accessToken = json.getString("access_token")
                     val refreshToken = json.optString("refresh_token", "")
                     if (refreshToken.isNotBlank()) {
-                        prefs.edit().putString(KEY_REFRESH_TOKEN, refreshToken).apply()
+                        prefs.edit().putString(KEY_REFRESH_TOKEN, refreshToken).putString(KEY_SAVED_COOKIE, rawCookie).apply()
                     }
                     return@withContext retrying { exchangeAccessTokenForXCloud(accessToken) }
                 }
@@ -342,6 +380,7 @@ class AuthRepository(private val context: Context) {
     private fun requestAuthCodeWithCookies(
         parsed: ParsedMicrosoftCookies,
         codeChallenge: String,
+        scope: String = SCOPE,
     ): String {
         val noRedirectClient = http.newBuilder()
             .followRedirects(false)
@@ -352,7 +391,7 @@ class AuthRepository(private val context: Context) {
             "?client_id=" + urlEncode(CLIENT_ID) +
             "&response_type=code" +
             "&redirect_uri=" + urlEncode(COOKIE_REDIRECT_URI) +
-            "&scope=" + urlEncode(SCOPE) +
+            "&scope=" + urlEncode(scope) +
             "&response_mode=query" +
             "&prompt=none" +
             "&code_challenge=" + urlEncode(codeChallenge) +
