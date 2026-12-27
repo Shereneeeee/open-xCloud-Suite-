@@ -53,7 +53,7 @@ class AuthRepository(private val context: Context) {
         private const val TAG = "XCloudAuth"
         private const val CLIENT_ID = "1f907974-e22b-4810-a9de-d9647380c97e"
         private const val SCOPE = "xboxlive.signin openid profile offline_access"
-        private const val COOKIE_REDIRECT_URI = "https://login.live.com/oauth20_desktop.srf"
+        private const val COOKIE_REDIRECT_URI = "https://www.xbox.com/auth/msa?action=loggedIn"
         private const val COOKIE_AUTHORIZE_URL = "https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize"
         private const val COOKIE_MAX_REDIRECTS = 5
         private const val COOKIE_UA = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
@@ -303,6 +303,7 @@ class AuthRepository(private val context: Context) {
         val req = Request.Builder()
             .url("https://login.microsoftonline.com/consumers/oauth2/v2.0/token")
             .header("Cache-Control", "no-store, must-revalidate, no-cache")
+            .header("Origin", "https://www.xbox.com")
             .post(body)
             .build()
         val (accessToken, refreshToken) = http.newCall(req).execute().use { resp ->
@@ -328,6 +329,7 @@ class AuthRepository(private val context: Context) {
             .followRedirects(false)
             .followSslRedirects(false)
             .build()
+        val jar = LinkedHashMap<String, String>()
         var currentUrl = COOKIE_AUTHORIZE_URL +
             "?client_id=" + urlEncode(CLIENT_ID) +
             "&response_type=code" +
@@ -338,38 +340,62 @@ class AuthRepository(private val context: Context) {
             "&code_challenge=" + urlEncode(codeChallenge) +
             "&code_challenge_method=S256"
 
-        for (hop in 0 until COOKIE_MAX_REDIRECTS) {
+        for (hop in 0 until COOKIE_MAX_REDIRECTS + 3) {
             val uri = URI(currentUrl)
             val host = uri.host?.lowercase().orEmpty()
             val allowedHost = host == "login.live.com" ||
                 host.endsWith(".login.live.com") ||
                 host == "login.microsoftonline.com" ||
-                host.endsWith(".login.microsoftonline.com")
+                host.endsWith(".login.microsoftonline.com") ||
+                host == "www.xbox.com" ||
+                host.endsWith(".xbox.com")
             if (!allowedHost) {
                 throw IOException("Unexpected redirect host during cookie sign-in: $host")
             }
-            val cookieHeader = parsed.headerFor(host)
-            if (cookieHeader.isBlank()) {
-                throw IOException("No cookies matched Microsoft login host ($host).")
+
+            // Gabungkan cookie hasil parse + Set-Cookie dari hop sebelumnya
+            val merged = LinkedHashMap<String, String>()
+            val baseHeader = parsed.headerFor(host)
+            if (baseHeader.isNotBlank()) {
+                for (part in baseHeader.split(';')) {
+                    val eq = part.indexOf('=')
+                    if (eq > 0) merged[part.substring(0, eq).trim()] = part.substring(eq + 1).trim()
+                }
             }
+            for ((k, v) in jar) merged[k] = v
+            val cookieHeader = merged.entries.joinToString("; ") { (k, v) -> "$k=$v" }
+
             val req = Request.Builder()
                 .url(currentUrl)
-                .header("Cookie", cookieHeader)
+                .apply { if (cookieHeader.isNotBlank()) header("Cookie", cookieHeader) }
                 .header("User-Agent", COOKIE_UA)
                 .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
                 .header("Cache-Control", "no-store")
                 .get()
                 .build()
-            val nextLocation = noRedirectClient.newCall(req).execute().use { resp ->
-                resp.header("Location")
-            } ?: throw IOException(
-                "Microsoft did not redirect with an auth code. Cookie may be expired or require interactive 2FA/consent."
-            )
+            val (httpCode, nextLocation, setCookies, bodySnippet) = noRedirectClient.newCall(req).execute().use { resp ->
+                val loc = resp.header("Location")
+                val cookies = resp.headers("Set-Cookie")
+                val snippet = if (loc == null) resp.body?.string().orEmpty().take(800) else ""
+                listOf(resp.code.toString(), loc.orEmpty(), cookies, snippet)
+            }
+            @Suppress("UNCHECKED_CAST")
+            for (sc in setCookies as List<String>) {
+                val nv = sc.substringBefore(';')
+                val eq = nv.indexOf('=')
+                if (eq > 0) jar[nv.substring(0, eq).trim()] = nv.substring(eq + 1).trim()
+            }
+            val loc = nextLocation as String
+            if (loc.isBlank()) {
+                val hr = Regex("HR=0x[0-9A-Fa-f]+").find(bodySnippet as String)?.value ?: ""
+                val extra = if (hr.isNotEmpty()) " ($hr)" else ""
+                throw IOException("HTTP $httpCode at $host with no redirect$extra. Format=${parsed.format.label}.")
+            }
 
-            val resolved = if (nextLocation.startsWith("http", ignoreCase = true)) {
-                nextLocation
+            val resolved = if (loc.startsWith("http", ignoreCase = true)) {
+                loc
             } else {
-                uri.resolve(nextLocation).toString()
+                uri.resolve(loc).toString()
             }
             extractQueryParam(resolved, "code")?.let { return it }
             extractQueryParam(resolved, "error")?.let { err ->
