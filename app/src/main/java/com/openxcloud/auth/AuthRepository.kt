@@ -168,22 +168,39 @@ class AuthRepository(private val context: Context) {
     suspend fun getMsalTransferToken(): String = withContext(Dispatchers.IO) {
         val refreshToken = prefs.getString(KEY_REFRESH_TOKEN, null)
             ?: throw IOException("No saved refresh token for MSAL transfer.")
-        val body = FormBody.Builder()
-            .add("client_id", CLIENT_ID)
-            .add("scope", "service::http://Passport.NET/purpose::PURPOSE_XBOX_CLOUD_CONSOLE_TRANSFER_TOKEN")
-            .add("grant_type", "refresh_token")
-            .add("refresh_token", refreshToken)
-            .build()
-        val req = Request.Builder()
-            .url("https://login.live.com/oauth20_token.srf")
-            .header("Origin", "https://www.xbox.com")
-            .post(body)
-            .build()
-        http.newCall(req).execute().use { resp ->
-            val txt = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) throw IOException("MSAL transfer token failed (${resp.code}): $txt")
-            JSONObject(txt).getString("access_token")
+        val transferScope = "service::http://Passport.NET/purpose::PURPOSE_XBOX_CLOUD_CONSOLE_TRANSFER_TOKEN"
+        val attempts = listOf(
+            "https://login.microsoftonline.com/consumers/oauth2/v2.0/token" to true,
+            "https://login.live.com/oauth20_token.srf" to true,
+            "https://login.live.com/oauth20_token.srf" to false,
+        )
+        var lastError = ""
+        for ((url, withOrigin) in attempts) {
+            val body = FormBody.Builder()
+                .add("client_id", CLIENT_ID)
+                .add("scope", transferScope)
+                .add("grant_type", "refresh_token")
+                .add("refresh_token", refreshToken)
+                .build()
+            val req = Request.Builder()
+                .url(url)
+                .apply { if (withOrigin) header("Origin", "https://www.xbox.com") }
+                .post(body)
+                .build()
+            val res = http.newCall(req).execute().use { resp ->
+                resp.isSuccessful to (resp.code to resp.body?.string().orEmpty())
+            }
+            if (res.first) {
+                val json = JSONObject(res.second.second)
+                val rotated = json.optString("refresh_token", "")
+                if (rotated.isNotBlank()) {
+                    prefs.edit().putString(KEY_REFRESH_TOKEN, rotated).apply()
+                }
+                return@withContext json.getString("access_token")
+            }
+            lastError = "($url origin=$withOrigin ${res.second.first}): ${res.second.second}"
         }
+        throw IOException("MSAL transfer token failed $lastError")
     }
 
     suspend fun startDeviceCodeAuth(): DeviceCodeResponse = withContext(Dispatchers.IO) {
