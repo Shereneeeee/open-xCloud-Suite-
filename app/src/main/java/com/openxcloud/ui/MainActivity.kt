@@ -36,6 +36,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -97,6 +98,10 @@ class MainActivity : AppCompatActivity() {
     private var accountMillis = -1L
     private var link: LinkState = LinkState.LOADING
     private var pendingDeviceCode: DeviceCodeResponse? = null
+    private val cookieFilePicker =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) handleCookieFileUri(uri)
+        }
 
     private lateinit var content: LinearLayout
     private lateinit var headerStatus: TextView
@@ -837,6 +842,17 @@ class MainActivity : AppCompatActivity() {
         authRetryBtn = makePill(t("signin.newcode")) { startSignIn() }.apply { visibility = View.GONE }
         buttons.addView(authRetryBtn)
         card.addView(buttons)
+        val cookieButtons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(8) }
+        }
+        cookieButtons.addView(makePill("Paste Cookie") { signInWithClipboardCookie() })
+        cookieButtons.addView(makePill("Import .txt") { openCookieFilePicker() })
+        card.addView(cookieButtons)
         card.addView(
             makePill(t("back")) {
                 setOverlayShown(signInOverlay, false)
@@ -2870,6 +2886,83 @@ class MainActivity : AppCompatActivity() {
                 "${titles.count { it.entitlement == null }} unknown",
         )
         recentTitles = recents
+    }
+
+    private fun signInWithClipboardCookie() {
+        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        val text = clipboard?.primaryClip
+            ?.takeIf { it.itemCount > 0 }
+            ?.getItemAt(0)
+            ?.coerceToText(this)
+            ?.toString()
+            ?.trim()
+            .orEmpty()
+        if (text.isBlank()) {
+            Toast.makeText(this, "Clipboard is empty", Toast.LENGTH_SHORT).show()
+            return
+        }
+        startCookieSignIn(text, source = "clipboard")
+    }
+
+    private fun openCookieFilePicker() {
+        runCatching {
+            cookieFilePicker.launch(arrayOf("text/plain", "application/json", "*/*"))
+        }.onFailure {
+            Toast.makeText(this, "No file picker available", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun handleCookieFileUri(uri: Uri) {
+        val maxBytes = 512 * 1024
+        val text = runCatching {
+            contentResolver.openInputStream(uri)?.use { stream ->
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(8192)
+                var total = 0
+                while (true) {
+                    val n = stream.read(buf)
+                    if (n < 0) break
+                    total += n
+                    if (total > maxBytes) {
+                        throw IllegalArgumentException("Cookie file is too large (max 512 KB).")
+                    }
+                    out.write(buf, 0, n)
+                }
+                out.toString(Charsets.UTF_8.name())
+            }.orEmpty()
+        }.getOrElse { e ->
+            Toast.makeText(this, "Failed to read file: ${e.message}", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (text.isBlank()) {
+            Toast.makeText(this, "Selected file is empty", Toast.LENGTH_SHORT).show()
+            return
+        }
+        startCookieSignIn(text, source = "file")
+    }
+
+    private fun startCookieSignIn(rawCookie: String, source: String) {
+        authJob?.cancel()
+        setOverlayShown(signInOverlay, true)
+        authCodeText.text = "COOKIE"
+        authStatusText.text = "Signing in with Microsoft cookie ($source)..."
+        authRetryBtn.visibility = View.GONE
+        Diagnostics.event("cookie sign-in started ($source)")
+        authJob = scope.launch {
+            try {
+                val auth = authRepo.loginWithCookie(rawCookie)
+                authStatusText.text = t("signin.approved")
+                setOverlayShown(signInOverlay, false)
+                Diagnostics.event("cookie sign-in approved, session on ${auth.host}")
+                onAuthenticated(auth)
+            } catch (e: Exception) {
+                lastAuthError = e.message.orEmpty()
+                Diagnostics.event("cookie sign-in failed ($source): ${e.message}")
+                authStatusText.text = "${t("signin.failed")}\n${lastAuthError}"
+                headerStatus.text = t("signin.failed") + " " + lastAuthError.take(50)
+                authRetryBtn.visibility = View.VISIBLE
+            }
+        }
     }
 
     private fun openLoginPage() {

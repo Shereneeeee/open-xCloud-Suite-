@@ -17,6 +17,13 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
+import java.net.URI
+import java.net.URLDecoder
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Base64
 import java.util.concurrent.TimeUnit
 
 data class DeviceCodeResponse(
@@ -46,6 +53,10 @@ class AuthRepository(private val context: Context) {
         private const val TAG = "XCloudAuth"
         private const val CLIENT_ID = "1f907974-e22b-4810-a9de-d9647380c97e"
         private const val SCOPE = "xboxlive.signin openid profile offline_access"
+        private const val COOKIE_REDIRECT_URI = "https://login.live.com/oauth20_desktop.srf"
+        private const val COOKIE_AUTHORIZE_URL = "https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize"
+        private const val COOKIE_MAX_REDIRECTS = 5
+        private const val COOKIE_UA = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
         private const val PREFS_NAME = "xcloud_tv_auth"
         private const val KEY_REFRESH_TOKEN = "refresh_token"
         private const val KEY_SELECTED_REGION = "selected_region_host"
@@ -260,6 +271,144 @@ class AuthRepository(private val context: Context) {
                 delay(500L * attempt)
             }
         }
+    }
+
+    /**
+     * Exchanges Microsoft session cookies (from a Netscape cookies.txt file, JSON export, or raw
+     * Cookie header pasted from the clipboard) for an OAuth2 authorization code via silent PKCE
+     * redirects without a WebView, then exchanges that code for access + refresh tokens so that
+     * `getMsalTransferToken()` continues to work during xCloud `ReadyToConnect`.
+     */
+    suspend fun loginWithCookie(rawCookie: String): XCloudSessionAuth = withContext(Dispatchers.IO) {
+        val parsed = runCatching { CookieParser.parse(rawCookie) }
+            .getOrElse { throw IOException("Could not parse cookie input: ${it.message}", it) }
+        if (parsed.cookies.isEmpty()) {
+            throw IOException("No valid Microsoft cookies found in the provided input.")
+        }
+        if (!parsed.hasMicrosoftSessionCookie()) {
+            throw IOException("Input does not contain a Microsoft auth cookie (e.g. __Host-MSAAUTH, MSPOK, PPAuth, or WLSSC).")
+        }
+
+        val (codeVerifier, codeChallenge) = generatePkcePair()
+        val authCode = requestAuthCodeWithCookies(parsed, codeChallenge)
+
+        val body = FormBody.Builder()
+            .add("client_id", CLIENT_ID)
+            .add("grant_type", "authorization_code")
+            .add("code", authCode)
+            .add("redirect_uri", COOKIE_REDIRECT_URI)
+            .add("code_verifier", codeVerifier)
+            .add("scope", SCOPE)
+            .build()
+        val req = Request.Builder()
+            .url("https://login.microsoftonline.com/consumers/oauth2/v2.0/token")
+            .header("Cache-Control", "no-store, must-revalidate, no-cache")
+            .post(body)
+            .build()
+        val (accessToken, refreshToken) = http.newCall(req).execute().use { resp ->
+            val txt = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IOException("Cookie OAuth token exchange failed (${resp.code}): ${txt.take(240)}")
+            }
+            val json = JSONObject(txt)
+            json.getString("access_token") to json.optString("refresh_token", "")
+        }
+        if (refreshToken.isBlank()) {
+            throw IOException("Microsoft did not return a refresh_token; streaming requires it for MSAL transfer.")
+        }
+        prefs.edit().putString(KEY_REFRESH_TOKEN, refreshToken).apply()
+        retrying { exchangeAccessTokenForXCloud(accessToken) }
+    }
+
+    private fun requestAuthCodeWithCookies(
+        parsed: ParsedMicrosoftCookies,
+        codeChallenge: String,
+    ): String {
+        val noRedirectClient = http.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+        var currentUrl = COOKIE_AUTHORIZE_URL +
+            "?client_id=" + urlEncode(CLIENT_ID) +
+            "&response_type=code" +
+            "&redirect_uri=" + urlEncode(COOKIE_REDIRECT_URI) +
+            "&scope=" + urlEncode(SCOPE) +
+            "&response_mode=query" +
+            "&prompt=none" +
+            "&code_challenge=" + urlEncode(codeChallenge) +
+            "&code_challenge_method=S256"
+
+        for (hop in 0 until COOKIE_MAX_REDIRECTS) {
+            val uri = URI(currentUrl)
+            val host = uri.host?.lowercase().orEmpty()
+            val allowedHost = host == "login.live.com" ||
+                host.endsWith(".login.live.com") ||
+                host == "login.microsoftonline.com" ||
+                host.endsWith(".login.microsoftonline.com")
+            if (!allowedHost) {
+                throw IOException("Unexpected redirect host during cookie sign-in: $host")
+            }
+            val cookieHeader = parsed.headerFor(host)
+            if (cookieHeader.isBlank()) {
+                throw IOException("No cookies matched Microsoft login host ($host).")
+            }
+            val req = Request.Builder()
+                .url(currentUrl)
+                .header("Cookie", cookieHeader)
+                .header("User-Agent", COOKIE_UA)
+                .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                .header("Cache-Control", "no-store")
+                .get()
+                .build()
+            val nextLocation = noRedirectClient.newCall(req).execute().use { resp ->
+                resp.header("Location")
+            } ?: throw IOException(
+                "Microsoft did not redirect with an auth code. Cookie may be expired or require interactive 2FA/consent."
+            )
+
+            val resolved = if (nextLocation.startsWith("http", ignoreCase = true)) {
+                nextLocation
+            } else {
+                uri.resolve(nextLocation).toString()
+            }
+            extractQueryParam(resolved, "code")?.let { return it }
+            extractQueryParam(resolved, "error")?.let { err ->
+                val desc = extractQueryParam(resolved, "error_description").orEmpty()
+                throw IOException("Cookie sign-in rejected ($err): ${desc.take(180)}")
+            }
+            currentUrl = resolved
+        }
+        throw IOException("Too many redirects during cookie sign-in; cookie may be expired.")
+    }
+
+    private fun generatePkcePair(): Pair<String, String> {
+        val bytes = ByteArray(32)
+        SecureRandom().nextBytes(bytes)
+        val enc = Base64.getUrlEncoder().withoutPadding()
+        val verifier = enc.encodeToString(bytes)
+        val digest = MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray(StandardCharsets.US_ASCII))
+        val challenge = enc.encodeToString(digest)
+        return verifier to challenge
+    }
+
+    private fun urlEncode(value: String): String =
+        URLEncoder.encode(value, StandardCharsets.UTF_8.name())
+
+    private fun extractQueryParam(url: String, key: String): String? {
+        val uri = runCatching { URI(url) }.getOrNull() ?: return null
+        val parts = listOfNotNull(uri.rawQuery, uri.rawFragment)
+        for (raw in parts) {
+            for (pair in raw.split('&')) {
+                val eq = pair.indexOf('=')
+                if (eq <= 0) continue
+                val k = pair.substring(0, eq)
+                if (k == key) {
+                    return URLDecoder.decode(pair.substring(eq + 1), StandardCharsets.UTF_8.name())
+                        .takeIf { it.isNotBlank() }
+                }
+            }
+        }
+        return null
     }
 
     suspend fun refreshAndLogin(): XCloudSessionAuth = withContext(Dispatchers.IO) {
